@@ -17,12 +17,11 @@ class TabletLlmApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final seedColor = Colors.deepPurple;
     return MaterialApp(
-      title: 'Tablet LLM',
+      title: 'NSD-ET1095A-on-device-LLM',
       theme: ThemeData(
         useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(seedColor: seedColor),
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
       ),
       home: const ChatHomePage(),
     );
@@ -42,89 +41,81 @@ class _ChatHomePageState extends State<ChatHomePage> {
   final ScrollController _scrollController = ScrollController();
 
   LlamaParent? _llama;
-  StreamSubscription<String>? _tokenSubscription;
-  StreamSubscription<CompletionEvent>? _completionSubscription;
+  StreamSubscription<String>? _tokenSub;
+  StreamSubscription<CompletionEvent>? _completionSub;
 
   String? _modelPath;
   String _status = 'Choose a GGUF model to load.';
-  bool _loadingModel = false;
+  bool _loading = false;
   bool _ready = false;
+  bool _generating = false;
 
-  StringBuffer _currentResponse = StringBuffer();
+  final StringBuffer _currentResponse = StringBuffer();
+  final List<Map<String, String>> _history = [];
+
+  String? _lastUser;
+  bool _shouldStopGeneration = false;
 
   @override
   void dispose() {
     _promptController.dispose();
     _scrollController.dispose();
-    _tokenSubscription?.cancel();
-    _completionSubscription?.cancel();
+    _tokenSub?.cancel();
+    _completionSub?.cancel();
     _llama?.dispose();
     super.dispose();
   }
 
-  Future<void> _pickModel() async {
-    setState(() {
-      _status = 'Opening file picker...';
-    });
+  // =========================
+  // PICK MODEL
+  // =========================
 
+  Future<void> _pickModel() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['gguf'],
     );
-    if (result == null || result.files.isEmpty) {
-      setState(() {
-        _status = 'Model selection canceled.';
-      });
-      return;
-    }
+    if (result == null || result.files.isEmpty) return;
 
     final picked = result.files.first;
-    final appDoc = await getApplicationDocumentsDirectory();
-    final dest = File(p.join(appDoc.path, picked.name));
+    final dir = await getApplicationDocumentsDirectory();
+    final dest = File(p.join(dir.path, picked.name));
+
+    if (picked.path != null) {
+      await File(picked.path!).copy(dest.path);
+    } else if (picked.bytes != null) {
+      await dest.writeAsBytes(picked.bytes!);
+    }
 
     setState(() {
-      _status = 'Copying ${picked.name} into app storage...';
+      _modelPath = dest.path;
+      _status = 'Model selected: ${p.basename(dest.path)}';
     });
-
-    try {
-      if (picked.path != null) {
-        await File(picked.path!).copy(dest.path);
-      } else if (picked.bytes != null) {
-        await dest.writeAsBytes(picked.bytes!);
-      } else {
-        throw Exception('Unable to read the selected file.');
-      }
-
-      setState(() {
-        _modelPath = dest.path;
-        _status = 'Model ready: ${p.basename(dest.path)}';
-      });
-    } catch (e) {
-      setState(() {
-        _status = 'Failed to copy model: $e';
-      });
-    }
   }
 
+  // =========================
+  // LOAD MODEL
+  // =========================
+
   Future<void> _loadModel() async {
-    if (_modelPath == null || _loadingModel) return;
+    if (_modelPath == null || _loading) return;
 
     setState(() {
-      _loadingModel = true;
+      _loading = true;
       _status = 'Loading model...';
     });
 
     final contextParams = ContextParams()
-      ..nCtx = 1024
-      ..nPredict = 512
-      ..nBatch = 8
-      ..nUbatch = 4;
+      ..nCtx = 2048
+      ..nPredict = 256
+      ..nBatch = 128
+      ..nUbatch = 32;
 
     final samplerParams = SamplerParams()
-      ..temp = 0.7
+      ..temp = 0.6
       ..topK = 40
       ..topP = 0.9
-      ..penaltyRepeat = 1.1;
+      ..penaltyRepeat = 1.15;
 
     final modelParams = ModelParams()
       ..mainGpu = -1
@@ -132,7 +123,7 @@ class _ChatHomePageState extends State<ChatHomePage> {
       ..useMemorymap = true
       ..useMemoryLock = false;
 
-    final loadCommand = LlamaLoad(
+    final load = LlamaLoad(
       path: _modelPath!,
       modelParams: modelParams,
       contextParams: contextParams,
@@ -140,83 +131,119 @@ class _ChatHomePageState extends State<ChatHomePage> {
       verbose: true,
     );
 
-    final parent = LlamaParent(loadCommand);
+    final parent = LlamaParent(load);
+
     try {
       await parent.init();
 
-      await _tokenSubscription?.cancel();
-      await _completionSubscription?.cancel();
+      _tokenSub?.cancel();
+      _completionSub?.cancel();
 
-      _tokenSubscription = parent.stream.listen((token) {
+      _tokenSub = parent.stream.listen((token) {
+        // 🔑 HARD STOP if model tries to switch roles
+        if (token.contains('<|user|>') || token.contains('<|system|>')) {
+          _shouldStopGeneration = true;
+          return;
+        }
+
+        if (_shouldStopGeneration) return;
+
         _currentResponse.write(token);
         setState(() {});
         _scrollToBottom();
       });
 
-      _completionSubscription = parent.completions.listen((event) {
+      _completionSub = parent.completions.listen((event) {
         if (event.success) {
-          _lines.add('Assistant: ${_currentResponse.toString()}');
+          final text = _currentResponse.toString().trim();
+          _lines.add('Assistant: $text');
+
+          _history.add({
+            'user': _lastUser ?? '',
+            'assistant': text,
+          });
+
+          if (_history.length > 6) _history.removeAt(0);
         } else {
-          _lines.add('Assistant error: ${event.errorDetails}');
+          _lines.add('Error: ${event.errorDetails}');
         }
+
         _currentResponse.clear();
-        setState(() {
-          _generating = false;
-        });
+        _shouldStopGeneration = false;
+
+        setState(() => _generating = false);
       });
 
       _llama?.dispose();
       _llama = parent;
 
       setState(() {
-        _status = 'Model ready. Enter prompt.';
         _ready = true;
+        _status = 'Model ready.';
+        _history.clear();
       });
     } catch (e, st) {
-      await parent.dispose();
-      setState(() {
-        _status = 'Failed to load: $e';
-      });
-      log('Load stack: $st');
+      log('$e\n$st');
+      setState(() => _status = 'Failed to load model');
     } finally {
-      setState(() {
-        _loadingModel = false;
-      });
+      setState(() => _loading = false);
     }
   }
 
-  bool _generating = false;
+  // =========================
+  // CHAT PROMPT (ChatML)
+  // =========================
+
+  String _buildChatPrompt(String user) {
+    final b = StringBuffer();
+
+    b.writeln('<|system|>');
+    b.writeln('You are a helpful assistant.');
+
+    for (final turn in _history) {
+      b.writeln('<|user|>');
+      b.writeln(turn['user']);
+      b.writeln('<|assistant|>');
+      b.writeln(turn['assistant']);
+    }
+
+    b.writeln('<|user|>');
+    b.writeln(user);
+    b.writeln('<|assistant|>');
+
+    return b.toString();
+  }
+
+  // =========================
+  // SEND PROMPT
+  // =========================
 
   Future<void> _sendPrompt() async {
-    final prompt = _promptController.text.trim();
-    if (prompt.isEmpty || !_ready || _llama == null || _generating) return;
+    final input = _promptController.text.trim();
+    if (input.isEmpty || !_ready || _generating || _llama == null) return;
 
     setState(() {
       _generating = true;
-      _lines.add('You: $prompt');
+      _lastUser = input;
+      _lines.add('You: $input');
       _promptController.clear();
       _currentResponse.clear();
+      _shouldStopGeneration = false;
     });
 
-    _scrollToBottom();
-
-    try {
-      await _llama!.sendPrompt(prompt);
-    } catch (e) {
-      setState(() {
-        _lines.add('Prompt error: $e');
-        _generating = false;
-      });
-    }
+    final prompt = _buildChatPrompt(input);
+    await _llama!.sendPrompt(prompt);
   }
+
+  // =========================
+  // UI
+  // =========================
 
   void _scrollToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollController.hasClients) {
-        _scrollController.animateTo(
+        _scrollController.jumpTo(
           _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 150),
-          curve: Curves.easeOut,
         );
       }
     });
@@ -224,16 +251,27 @@ class _ChatHomePageState extends State<ChatHomePage> {
 
   @override
   Widget build(BuildContext context) {
-    final statusColor = _ready ? Colors.green : Colors.orange;
     return Scaffold(
-      appBar: AppBar(title: const Text('Tablet LLM')),
+      appBar: AppBar(
+        title: const Text('NSD-ET1095A-on-device-LLM'),
+        actions: [
+          if (_ready)
+            IconButton(
+              icon: const Icon(Icons.clear),
+              onPressed: () {
+                setState(() {
+                  _lines.clear();
+                  _history.clear();
+                });
+              },
+            ),
+        ],
+      ),
       body: Column(
         children: [
           ListTile(
             title: Text(_status),
             subtitle: Text(_modelPath ?? 'No model selected'),
-            leading: Icon(_ready ? Icons.check_circle : Icons.hourglass_top,
-                color: statusColor),
             trailing: ElevatedButton(
               onPressed: _pickModel,
               child: const Text('Pick GGUF'),
@@ -241,17 +279,11 @@ class _ChatHomePageState extends State<ChatHomePage> {
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
-              children: [
-                Expanded(
-                  child: ElevatedButton(
-                    onPressed: _loadingModel ? null : _loadModel,
-                    child: _loadingModel
-                        ? const CircularProgressIndicator()
-                        : const Text('Load model'),
-                  ),
-                ),
-              ],
+            child: ElevatedButton(
+              onPressed: _loading ? null : _loadModel,
+              child: _loading
+                  ? const CircularProgressIndicator()
+                  : const Text('Load model'),
             ),
           ),
           const Divider(),
@@ -266,10 +298,7 @@ class _ChatHomePageState extends State<ChatHomePage> {
                     child: Text(line),
                   ),
                 if (_currentResponse.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Text('Assistant: ${_currentResponse.toString()}'),
-                  ),
+                  Text('Assistant: ${_currentResponse.toString()}'),
               ],
             ),
           ),
@@ -280,10 +309,12 @@ class _ChatHomePageState extends State<ChatHomePage> {
                 Expanded(
                   child: TextField(
                     controller: _promptController,
-                    decoration: const InputDecoration(
-                        hintText: 'Enter prompt...',
-                        border: OutlineInputBorder()),
                     enabled: _ready && !_generating,
+                    decoration: const InputDecoration(
+                      hintText: 'Enter prompt...',
+                      border: OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => _sendPrompt(),
                   ),
                 ),
                 const SizedBox(width: 12),
