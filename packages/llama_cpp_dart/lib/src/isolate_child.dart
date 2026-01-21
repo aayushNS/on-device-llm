@@ -57,6 +57,9 @@ class LlamaChild extends IsolateChild<LlamaResponse, LlamaCommand> {
 
       case LlamaFreeSlot(:final slotId):
         _handleFreeSlot(slotId);
+
+      case LlamaTokenize(:final text, :final addBos):
+        _handleTokenize(text, addBos);
     }
   }
 
@@ -251,8 +254,10 @@ class LlamaChild extends IsolateChild<LlamaResponse, LlamaCommand> {
       Stream<String> tokenStream;
 
       if (images != null && images.isNotEmpty) {
+        llama!.clear();
         tokenStream = llama!.generateWithMedia(prompt, inputs: images);
       } else {
+        llama!.clear();
         llama!.setPrompt(prompt);
         tokenStream = llama!.generateText();
       }
@@ -274,6 +279,19 @@ class LlamaChild extends IsolateChild<LlamaResponse, LlamaCommand> {
     } catch (e) {
       sendToParent(
           LlamaResponse.error("Generation error: ${e.toString()}", promptId));
+    }
+  }
+
+  void _handleTokenize(String text, bool addBos) {
+    if (llama == null) {
+      sendToParent(LlamaResponse.error("Model not initialized"));
+      return;
+    }
+    try {
+      final tokens = llama!.tokenize(text, addBos);
+      sendToParent(LlamaResponse.tokens(tokens));
+    } catch (e) {
+      sendToParent(LlamaResponse.error("Tokenization error: $e"));
     }
   }
 }

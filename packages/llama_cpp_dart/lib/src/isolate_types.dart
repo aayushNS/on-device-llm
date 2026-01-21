@@ -69,6 +69,12 @@ class LlamaLoad extends LlamaCommand {
   });
 }
 
+class LlamaTokenize extends LlamaCommand {
+  final String text;
+  final bool addBos;
+  LlamaTokenize(this.text, {this.addBos = true});
+}
+
 class LlamaResponse {
   final String text;
   final bool isDone;
@@ -77,6 +83,7 @@ class LlamaResponse {
   final String? errorDetails;
   final bool isConfirmation;
   final List<double>? embeddings;
+  final List<int>? tokens;
   
   final Uint8List? stateData; 
 
@@ -88,6 +95,7 @@ class LlamaResponse {
     this.errorDetails,
     this.isConfirmation = false,
     this.embeddings,
+    this.tokens,
     this.stateData,
   });
 
@@ -116,6 +124,15 @@ class LlamaResponse {
       status: LlamaStatus.error,
       promptId: promptId,
       errorDetails: errorMessage,
+    );
+  }
+
+  factory LlamaResponse.tokens(List<int> tokens) {
+    return LlamaResponse(
+      text: "",
+      isDone: true,
+      tokens: tokens,
+      status: null,
     );
   }
 }

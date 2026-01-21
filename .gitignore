@@ -71,3 +71,16 @@ gradlew.bat
 # *.gguf
 # *.bin
 # *.safetensors
+
+# Images
+# Images
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.bmp
+*.tiff
+*.svg
+*.ico
+

@@ -33,6 +33,7 @@ class LlamaParent {
 
   StreamSubscription<LlamaResponse>? _subscription;
   bool _isGenerating = false;
+  String? _modelPath;
   LlamaStatus _status = LlamaStatus.uninitialized;
   LlamaStatus get status => _status;
 
@@ -45,6 +46,7 @@ class LlamaParent {
   Completer<void>? _readyCompleter;
   Completer<void>? _operationCompleter;
   Completer<List<double>>? _embeddingsCompleter;
+  Completer<List<int>>? _tokenizeCompleter;
 
   Completer<Uint8List>? _stateCompleter;
 
@@ -66,6 +68,7 @@ class LlamaParent {
   bool _isProcessingQueue = false;
 
   Object? _currentScope;
+  List<String> _stopStrings = const [];
 
   LlamaParent(this.loadCommand, [this.formatter]);
 
@@ -84,9 +87,20 @@ class LlamaParent {
     await _sendCommand(LlamaInit(Llama.libraryPath), "library initialization");
 
     _status = LlamaStatus.loading;
+    _stopStrings = _deriveStopStrings(loadCommand.path);
     await _sendCommand(loadCommand, "model loading");
 
+    _modelPath = loadCommand.path;
     await _readyCompleter!.future;
+  }
+
+  List<String> _deriveStopStrings(String? modelPath) {
+    final path = (modelPath ?? "").toLowerCase();
+    if (path.contains('gemma')) {
+      return const ['<start_of_turn>user'];
+    }
+    // Default ChatML / LFM-style
+    return const ['<|im_start|>user'];
   }
 
   void _onData(LlamaResponse data) {
@@ -105,6 +119,13 @@ class LlamaParent {
       }
       return;
     }
+    if (data.tokens != null) {
+      if (_tokenizeCompleter != null && !_tokenizeCompleter!.isCompleted) {
+        _tokenizeCompleter!.complete(data.tokens);
+        _tokenizeCompleter = null;
+      }
+      return;
+    }
 
     if (data.status == LlamaStatus.error && data.errorDetails != null) {
       final ex = LlamaException(data.errorDetails!);
@@ -116,6 +137,10 @@ class LlamaParent {
       if (_stateCompleter != null && !_stateCompleter!.isCompleted) {
         _stateCompleter!.completeError(ex);
         _stateCompleter = null;
+      }
+      if (_tokenizeCompleter != null && !_tokenizeCompleter!.isCompleted) {
+        _tokenizeCompleter!.completeError(ex);
+        _tokenizeCompleter = null;
       }
     }
 
@@ -304,6 +329,19 @@ class LlamaParent {
     return _embeddingsCompleter!.future;
   }
 
+  Future<List<int>> tokenize(String text, {bool addBos = true}) async {
+    _tokenizeCompleter = Completer<List<int>>();
+    _tokenizeCompleter!.future.catchError((_) {});
+    _parent.sendToChild(id: 1, data: LlamaTokenize(text, addBos: addBos));
+    return _tokenizeCompleter!.future.timeout(
+      const Duration(seconds: 10),
+      onTimeout: () {
+        _tokenizeCompleter = null;
+        throw TimeoutException("Tokenization timed out");
+      },
+    );
+  }
+
   Future<void> dispose() async {
     _isGenerating = false;
     _status = LlamaStatus.disposed;
@@ -312,6 +350,7 @@ class LlamaParent {
     if (_operationCompleter != null && !_operationCompleter!.isCompleted) _operationCompleter!.completeError("Disposed");
     if (_embeddingsCompleter != null && !_embeddingsCompleter!.isCompleted) _embeddingsCompleter!.completeError("Disposed");
     if (_stateCompleter != null && !_stateCompleter!.isCompleted) _stateCompleter!.completeError("Disposed");
+    if (_tokenizeCompleter != null && !_tokenizeCompleter!.isCompleted) _tokenizeCompleter!.completeError("Disposed");
 
     for (var p in _promptQueue) {
       if (!p.idCompleter.isCompleted) p.idCompleter.completeError("Disposed");

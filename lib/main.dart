@@ -28,6 +28,251 @@ class TabletLlmApp extends StatelessWidget {
   }
 }
 
+enum ChatRole {
+  user,
+  assistant,
+  system,
+}
+
+enum ChatTemplate {
+  chatml,
+  gemma,
+}
+
+class ChatMessage {
+  const ChatMessage({
+    required this.role,
+    required this.text,
+  });
+
+  final ChatRole role;
+  final String text;
+}
+
+/// Token-accurate sliding window that pins the system prompt and trims oldest
+/// non-system turns until the serialized prompt fits within the context budget.
+class ChatMemory {
+  ChatMemory({
+    required this.parent,
+    required this.nCtx,
+    required this.responseReserve,
+    required ChatTemplate template,
+    required String systemPrompt,
+  })  : _template = template,
+        _systemPrompt = systemPrompt {
+    _buffer.add(ChatMessage(role: ChatRole.system, text: systemPrompt));
+  }
+
+  final LlamaParent parent;
+  final int nCtx;
+  final int responseReserve;
+  ChatTemplate _template;
+  final String _systemPrompt;
+  final List<ChatMessage> _buffer = [];
+
+  set template(ChatTemplate value) {
+    _template = value;
+  }
+
+  Future<String> addMessage(ChatMessage message) async {
+    _buffer.add(message);
+    await _trimToFit();
+    return _buildPrompt();
+  }
+
+  void reset() {
+    _buffer
+      ..clear()
+      ..add(ChatMessage(role: ChatRole.system, text: _systemPrompt));
+  }
+
+  Future<void> _trimToFit() async {
+    while (true) {
+      final prompt = _buildPrompt();
+      final tokens = await parent.tokenize(prompt, addBos: true);
+      if (tokens.length <= nCtx - responseReserve) return;
+      if (_buffer.length <= 2) {
+        throw StateError('Prompt exceeds available context window.');
+      }
+      // Remove the oldest non-system turn (user + assistant if present).
+      final removed = _buffer.removeAt(1);
+      if (removed.role == ChatRole.user &&
+          _buffer.length > 1 &&
+          _buffer[1].role == ChatRole.assistant) {
+        _buffer.removeAt(1);
+      }
+    }
+  }
+
+  String _buildPrompt() {
+    final b = StringBuffer();
+
+    if (_template == ChatTemplate.gemma) {
+      for (final msg in _buffer) {
+        switch (msg.role) {
+          case ChatRole.system:
+            b.writeln('<start_of_turn>user');
+            b.writeln('System instruction: ${msg.text}');
+            b.writeln('<end_of_turn>');
+            break;
+          case ChatRole.user:
+            b.writeln('<start_of_turn>user');
+            b.writeln(msg.text);
+            b.writeln('<end_of_turn>');
+            break;
+          case ChatRole.assistant:
+            b.writeln('<start_of_turn>model');
+            b.writeln(msg.text);
+            b.writeln('<end_of_turn>');
+            break;
+        }
+      }
+      b.writeln('<start_of_turn>model');
+      return b.toString();
+    }
+
+    // ChatML with start-of-text marker, per LFM2.5 card.
+    b.writeln('<|startoftext|>');
+    for (final msg in _buffer) {
+      switch (msg.role) {
+        case ChatRole.system:
+          b.writeln('<|im_start|>system');
+          b.writeln(msg.text);
+          b.writeln('<|im_end|>');
+          break;
+        case ChatRole.user:
+          b.writeln('<|im_start|>user');
+          b.writeln(msg.text);
+          b.writeln('<|im_end|>');
+          break;
+        case ChatRole.assistant:
+          b.writeln('<|im_start|>assistant');
+          b.writeln(msg.text);
+          b.writeln('<|im_end|>');
+          break;
+      }
+    }
+    b.writeln('<|im_start|>assistant');
+    return b.toString();
+  }
+
+  List<String> stopStrings() {
+    if (_template == ChatTemplate.gemma) {
+      return const ['<start_of_turn>user'];
+    }
+    return const ['<|im_start|>user'];
+  }
+}
+
+class MessageBubble extends StatelessWidget {
+  const MessageBubble({
+    super.key,
+    required this.message,
+    this.isStreaming = false,
+  });
+
+  final ChatMessage message;
+  final bool isStreaming;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final maxWidth = MediaQuery.sizeOf(context).width * 0.74;
+
+    final isUser = message.role == ChatRole.user;
+    final isAssistant = message.role == ChatRole.assistant;
+    final isSystem = message.role == ChatRole.system;
+
+    final alignment = isUser
+        ? Alignment.centerRight
+        : isSystem
+            ? Alignment.center
+            : Alignment.centerLeft;
+    final crossAxisAlignment = isUser
+        ? CrossAxisAlignment.end
+        : isSystem
+            ? CrossAxisAlignment.center
+            : CrossAxisAlignment.start;
+
+    final backgroundColor = isUser
+        ? scheme.primaryContainer
+        : isAssistant
+            ? scheme.surfaceVariant
+            : scheme.errorContainer;
+    final foregroundColor = isUser
+        ? scheme.onPrimaryContainer
+        : isAssistant
+            ? scheme.onSurfaceVariant
+            : scheme.onErrorContainer;
+
+    final label = isUser
+        ? 'You'
+        : isAssistant
+            ? (isStreaming ? 'Assistant (typing)' : 'Assistant')
+            : null;
+
+    final bubbleRadius = isSystem
+        ? BorderRadius.circular(16)
+        : BorderRadius.only(
+            topLeft: const Radius.circular(18),
+            topRight: const Radius.circular(18),
+            bottomLeft: isUser
+                ? const Radius.circular(18)
+                : const Radius.circular(6),
+            bottomRight: isUser
+                ? const Radius.circular(6)
+                : const Radius.circular(18),
+          );
+
+    return Align(
+      alignment: alignment,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Column(
+            crossAxisAlignment: crossAxisAlignment,
+            children: [
+              if (label != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(
+                    label,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: foregroundColor.withOpacity(0.7),
+                    ),
+                  ),
+                ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: backgroundColor,
+                  borderRadius: bubbleRadius,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 10,
+                    horizontal: 12,
+                  ),
+                  child: Text(
+                    message.text,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: foregroundColor,
+                      height: 1.4,
+                      fontStyle:
+                          isStreaming ? FontStyle.italic : FontStyle.normal,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class ChatHomePage extends StatefulWidget {
   const ChatHomePage({super.key});
 
@@ -36,9 +281,10 @@ class ChatHomePage extends StatefulWidget {
 }
 
 class _ChatHomePageState extends State<ChatHomePage> {
-  final List<String> _lines = [];
+  final List<ChatMessage> _messages = [];
   final TextEditingController _promptController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  static const _systemPrompt = 'You are a helpful assistant.';
 
   LlamaParent? _llama;
   StreamSubscription<String>? _tokenSub;
@@ -49,12 +295,16 @@ class _ChatHomePageState extends State<ChatHomePage> {
   bool _loading = false;
   bool _ready = false;
   bool _generating = false;
+  ChatTemplate _template = ChatTemplate.chatml;
 
   final StringBuffer _currentResponse = StringBuffer();
-  final List<Map<String, String>> _history = [];
+  ChatMemory? _memory;
+  List<String> _stopStrings = const [];
 
-  String? _lastUser;
-  bool _shouldStopGeneration = false;
+  bool get _isGemmaModel {
+    final name = _modelPath?.toLowerCase() ?? '';
+    return name.contains('gemma');
+  }
 
   @override
   void dispose() {
@@ -105,11 +355,21 @@ class _ChatHomePageState extends State<ChatHomePage> {
       _status = 'Loading model...';
     });
 
+    final modelLower = _modelPath!.toLowerCase();
+    _template = modelLower.contains('gemma')
+        ? ChatTemplate.gemma
+        : ChatTemplate.chatml;
+    _stopStrings = _template == ChatTemplate.gemma
+        ? const ['<start_of_turn>user']
+        : const ['<|im_start|>user'];
+
     final contextParams = ContextParams()
       ..nCtx = 2048
-      ..nPredict = 256
-      ..nBatch = 128
-      ..nUbatch = 32;
+      ..nPredict = 1024
+      ..nBatch = 2048
+      ..nUbatch = 64
+      ..nThreads = 4
+      ..nThreadsBatch = 4;
 
     final samplerParams = SamplerParams()
       ..temp = 0.6
@@ -140,37 +400,41 @@ class _ChatHomePageState extends State<ChatHomePage> {
       _completionSub?.cancel();
 
       _tokenSub = parent.stream.listen((token) {
-        // 🔑 HARD STOP if model tries to switch roles
-        if (token.contains('<|user|>') || token.contains('<|system|>')) {
-          _shouldStopGeneration = true;
-          return;
-        }
-
-        if (_shouldStopGeneration) return;
-
         _currentResponse.write(token);
         setState(() {});
         _scrollToBottom();
       });
 
-      _completionSub = parent.completions.listen((event) {
+      _completionSub = parent.completions.listen((event) async {
         if (event.success) {
           final text = _currentResponse.toString().trim();
-          _lines.add('Assistant: $text');
-
-          _history.add({
-            'user': _lastUser ?? '',
-            'assistant': text,
-          });
-
-          if (_history.length > 6) _history.removeAt(0);
+          _messages.add(
+            ChatMessage(role: ChatRole.assistant, text: text),
+          );
+          if (_memory != null) {
+            try {
+              await _memory!.addMessage(
+                ChatMessage(role: ChatRole.assistant, text: text),
+              );
+            } catch (e) {
+              _messages.add(
+                ChatMessage(
+                  role: ChatRole.system,
+                  text: 'Context error while adding reply: $e',
+                ),
+              );
+            }
+          }
         } else {
-          _lines.add('Error: ${event.errorDetails}');
+          _messages.add(
+            ChatMessage(
+              role: ChatRole.system,
+              text: 'Error: ${event.errorDetails}',
+            ),
+          );
         }
 
         _currentResponse.clear();
-        _shouldStopGeneration = false;
-
         setState(() => _generating = false);
       });
 
@@ -180,7 +444,15 @@ class _ChatHomePageState extends State<ChatHomePage> {
       setState(() {
         _ready = true;
         _status = 'Model ready.';
-        _history.clear();
+        _messages.clear();
+        _currentResponse.clear();
+        _memory = ChatMemory(
+          parent: parent,
+          nCtx: contextParams.nCtx,
+          responseReserve: 256,
+          template: _template,
+          systemPrompt: _systemPrompt,
+        );
       });
     } catch (e, st) {
       log('$e\n$st');
@@ -194,45 +466,37 @@ class _ChatHomePageState extends State<ChatHomePage> {
   // CHAT PROMPT (ChatML)
   // =========================
 
-  String _buildChatPrompt(String user) {
-    final b = StringBuffer();
-
-    b.writeln('<|system|>');
-    b.writeln('You are a helpful assistant.');
-
-    for (final turn in _history) {
-      b.writeln('<|user|>');
-      b.writeln(turn['user']);
-      b.writeln('<|assistant|>');
-      b.writeln(turn['assistant']);
-    }
-
-    b.writeln('<|user|>');
-    b.writeln(user);
-    b.writeln('<|assistant|>');
-
-    return b.toString();
-  }
-
   // =========================
   // SEND PROMPT
   // =========================
 
   Future<void> _sendPrompt() async {
     final input = _promptController.text.trim();
-    if (input.isEmpty || !_ready || _generating || _llama == null) return;
+    if (input.isEmpty || !_ready || _generating || _llama == null || _memory == null) return;
 
     setState(() {
       _generating = true;
-      _lastUser = input;
-      _lines.add('You: $input');
+      _messages.add(ChatMessage(role: ChatRole.user, text: input));
       _promptController.clear();
       _currentResponse.clear();
-      _shouldStopGeneration = false;
     });
 
-    final prompt = _buildChatPrompt(input);
-    await _llama!.sendPrompt(prompt);
+    try {
+      final prompt = await _memory!.addMessage(
+        ChatMessage(role: ChatRole.user, text: input),
+      );
+      await _llama!.sendPrompt(prompt);
+    } catch (e) {
+      setState(() {
+        _generating = false;
+        _messages.add(
+          ChatMessage(
+            role: ChatRole.system,
+            text: 'Context error: $e',
+          ),
+        );
+      });
+    }
   }
 
   // =========================
@@ -260,8 +524,10 @@ class _ChatHomePageState extends State<ChatHomePage> {
               icon: const Icon(Icons.clear),
               onPressed: () {
                 setState(() {
-                  _lines.clear();
-                  _history.clear();
+                  _messages.clear();
+                  _currentResponse.clear();
+                  _memory?.reset();
+                  _memory?.template = _template;
                 });
               },
             ),
@@ -292,13 +558,16 @@ class _ChatHomePageState extends State<ChatHomePage> {
               controller: _scrollController,
               padding: const EdgeInsets.all(16),
               children: [
-                for (final line in _lines)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Text(line),
-                  ),
+                for (final message in _messages)
+                  MessageBubble(message: message),
                 if (_currentResponse.isNotEmpty)
-                  Text('Assistant: ${_currentResponse.toString()}'),
+                  MessageBubble(
+                    message: ChatMessage(
+                      role: ChatRole.assistant,
+                      text: _currentResponse.toString(),
+                    ),
+                    isStreaming: true,
+                  ),
               ],
             ),
           ),
